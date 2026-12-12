@@ -1,0 +1,93 @@
+#!/bin/bash
+# Warm 3.9G 回归测试：结果全部打到 stdout，开机时由 systemd 捕获并输出到串口
+exec > >(tee /tmp/regress.log) 2>&1
+P=0; F=0
+ok()   { P=$((P+1)); echo "PASS  $*"; }
+bad()  { F=$((F+1)); echo "FAIL  $*"; }
+
+echo "=========== WARM 3.9G REGRESSION ==========="
+echo "--- 1. dnf ---"
+if dnf --version 2>/dev/null | head -1 | grep -q "^4."; then ok "dnf --version"; else bad "dnf --version"; fi
+if dnf repolist 2>/dev/null | grep -q baseos; then ok "dnf repolist"; else bad "dnf repolist"; fi
+
+echo "--- 2. automount ---"
+if command -v automount >/dev/null; then ok "automount present"; else bad "automount missing"; fi
+automount > /tmp/am.out 2>&1
+if grep -q "OK ->" /tmp/am.out; then ok "automount mounted something"; cat /tmp/am.out; else bad "automount mounted nothing"; cat /tmp/am.out; fi
+
+echo "--- 3. hijack ---"
+if command -v hijack >/dev/null; then ok "hijack present"; else bad "hijack missing"; fi
+hijack -h 2>&1 | grep -q "NETWORK HIJACK TOOLBOX" && ok "hijack -h" || bad "hijack -h"
+hijack --help 2>&1 | grep -q "NETWORK HIJACK TOOLBOX" && ok "hijack --help" || bad "hijack --help"
+hijack bogus 2>&1 | grep -q "unknown mode" && ok "hijack bogus" || bad "hijack bogus"
+for b in bettercap mitmdump arpspoof dnsspoof tcpkill tcpdump nmap socat; do
+  command -v $b >/dev/null && ok "tool $b" || bad "tool $b"
+done
+
+echo "--- 4. compilers ---"
+for c in gcc g++ clang rustc cargo go python3 perl ruby node java javac; do
+  command -v $c >/dev/null && ok "compiler $c" || bad "compiler $c"
+done
+
+echo "--- 5. ollama / clippy ---"
+systemctl is-active ollama >/dev/null 2>&1 && ok "ollama.service active" || bad "ollama.service"
+curl -s -m 60 http://127.0.0.1:11434/api/tags | grep -q clippy && ok "model clippy present" || bad "model clippy"
+
+echo "--- 6. browser stack ---"
+for b in /usr/bin/Xvfb /usr/bin/xwd /usr/bin/convert /opt/google/chrome/chrome; do
+  [ -x "$b" ] && ok "browser dep $b" || bad "browser dep $b"
+done
+/opt/google/chrome/chrome --version 2>/dev/null | grep -q "Google Chrome" && ok "chrome --version" || bad "chrome --version"
+
+echo "--- 7. ui ---"
+[ -x /usr/local/bin/despair-ui ] && ok "despair-ui binary" || bad "despair-ui binary"
+systemctl is-active despair-ui >/dev/null 2>&1 && ok "despair-ui.service active" || bad "despair-ui.service"
+ps aux | grep -q "[d]espair-ui" && ok "despair-ui running" || bad "despair-ui running"
+
+echo "--- 8b. pentest toolbox ---"
+for t in nmap masscan hydra ncrack nikto sqlmap gobuster dirsearch whatweb nuclei sslscan tshark tcpdump bettercap mitmdump r2 gdb yara tor torsocks proxychains4 dsniff socat tcpflow tcpreplay hping3 fping traceroute dig; do
+  command -v $t >/dev/null && ok "pentest $t" || bad "pentest $t"
+done
+[ -x /usr/local/bin/pentest ] && ok "pentest menu" || bad "pentest menu"
+sqlmap --version 2>/dev/null | grep -qi "sqlmap" && ok "sqlmap runs" || bad "sqlmap runs"
+nikto -Version 2>/dev/null | grep -qi "Nikto" && ok "nikto runs" || bad "nikto runs"
+hydra -h 2>&1 | grep -qi "Hydra v" && ok "hydra runs" || bad "hydra runs"
+nmap --version 2>/dev/null | grep -qi "Nmap version" && ok "nmap runs" || bad "nmap runs"
+hijack -h 2>&1 | grep -q "sql" && ok "hijack offensive modes" || bad "hijack offensive modes"
+python3 -c "import scapy" 2>/dev/null && ok "scapy import" || bad "scapy import"
+[ -f /usr/share/wordlists/common.txt ] && ok "wordlist common" || bad "wordlist common"
+echo "--- 8. network ---"
+if ip -brief addr show | grep -qE "10\.0\.2\.|192\.168\.|inet "; then ok "ipv4 address"; else bad "ipv4 address"; ip -brief addr show; fi
+timeout 15 ping -c 1 223.5.5.5 >/dev/null 2>&1 && ok "ping 223.5.5.5" || bad "ping 223.5.5.5"
+
+echo "--- 9. super compatibility (kernel binfmt) ---"
+[ -x /usr/libexec/despair-binfmt ] && ok "binfmt dispatcher" || bad "binfmt dispatcher"
+mountpoint -q /proc/sys/fs/binfmt_misc && ok "binfmt_misc mounted" || bad "binfmt_misc mounted"
+for h in despair-mz despair-ne despair-lx despair-machofat despair-macho64le despair-com despair-dos; do
+  [ -e /proc/sys/fs/binfmt_misc/$h ] && ok "binfmt handler $h" || bad "binfmt handler $h"
+done
+DESPAIR_BINFMT_DRYRUN=1 /usr/libexec/despair-binfmt /root/compat/wintest.exe 2>/dev/null | grep -q -- "-> pe64" && ok "dispatch PE64" || bad "dispatch PE64"
+DESPAIR_BINFMT_DRYRUN=1 /usr/libexec/despair-binfmt /root/compat/dos/HELLO.COM 2>/dev/null | grep -q -- "-> dos" && ok "dispatch COM" || bad "dispatch COM"
+wine --version 2>/dev/null | grep -q "wine-8" && ok "wine runs" || bad "wine runs"
+/usr/bin/dosbox --version 2>/dev/null | grep -qi "dosbox" && ok "dosbox runs" || bad "dosbox runs"
+[ -x /usr/libexec/qemu-kvm ] && ok "qemu emulator" || bad "qemu emulator"
+for e in /usr/bin/os2run /usr/bin/macrun /usr/bin/winrun; do
+  [ -x "$e" ] && ok "launcher $e" || bad "launcher $e"
+done
+[ -x /usr/local/bin/compat ] && ok "compat cli" || bad "compat cli"
+/usr/local/bin/compat test 2>&1 | grep -q "RESULT: 10 passed, 0 failed" && ok "compat selftest" || bad "compat selftest"
+# 真正证明内核派发：DESPAIR_BINFMT_DRYRUN=1 时解释器只打印 "<path> -> <kind>"
+# 就退出。这行输出只有在 execve 走了 binfmt_misc 才会出现，直接跑程序不会有。
+chmod 0755 /root/compat/dos/HELLO.COM /root/compat/wintest.exe 2>/dev/null
+co=$(timeout 10 env DESPAIR_BINFMT_DRYRUN=1 /root/compat/dos/HELLO.COM 2>&1); crc=$?
+echo "  [dbg com] rc=$crc out=$co"
+case "$co" in *"-> dos"*) ok "kernel dispatch COM -> dos" ;; *) bad "kernel dispatch COM -> dos" ;; esac
+eo=$(timeout 10 env DESPAIR_BINFMT_DRYRUN=1 /root/compat/wintest.exe 2>&1); erc=$?
+echo "  [dbg exe] rc=$erc out=$eo"
+case "$eo" in *"-> pe64"*) ok "kernel dispatch EXE -> pe64" ;; *) bad "kernel dispatch EXE -> pe64" ;; esac
+echo "  [dbg handlers]"; ls /proc/sys/fs/binfmt_misc/ 2>&1 | tr '\n' ' '; echo
+sed -n '1,4p' /proc/sys/fs/binfmt_misc/despair-com-upper 2>&1
+
+echo "==========================================="
+echo "RESULT: $P passed, $F failed"
+echo "=========== REGRESSION END ==============="

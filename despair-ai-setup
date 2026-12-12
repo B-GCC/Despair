@@ -1,0 +1,29 @@
+#!/bin/bash
+# despair-ai-setup : pull the default model on first boot if it is missing
+set -u
+MODEL="${DESPAIR_MODEL:-qwen2.5:0.5b}"
+LOG=/var/log/despair-ai.log
+mkdir -p /var/lib/ollama/models
+
+echo "[$(date)] despair-ai-setup start, model=$MODEL" >> "$LOG"
+
+# wait for ollama to answer (up to 120s)
+for i in $(seq 1 60); do
+  if /usr/local/bin/ollama list >/dev/null 2>&1; then break; fi
+  sleep 2
+done
+
+if /usr/local/bin/ollama list 2>/dev/null | grep -q "^${MODEL%%:*}"; then
+  echo "[$(date)] model already present" >> "$LOG"
+  exit 0
+fi
+
+# only pull when we actually have network
+if ! ping -c1 -W3 223.5.5.5 >/dev/null 2>&1 && ! ping -c1 -W3 1.1.1.1 >/dev/null 2>&1; then
+  echo "[$(date)] no network, skipping model pull" >> "$LOG"
+  exit 0
+fi
+
+echo "[$(date)] pulling $MODEL" >> "$LOG"
+/usr/local/bin/ollama pull "$MODEL" >> "$LOG" 2>&1
+echo "[$(date)] pull done rc=$?" >> "$LOG"

@@ -1,0 +1,89 @@
+#!/usr/bin/python3
+"""Despair OS 即插即用守护进程：监听 udev block remove 事件，卸载失效挂载点。
+
+为什么需要它（不能只靠 udev 规则）：
+  - RUN+= 处于 seccomp 沙箱，mount()/AF_UNIX 都被禁；
+  - remove 事件的 SYSTEMD_WANTS 会被 systemd 丢弃（dev-*.device 正在销毁）；
+  - 本进程是普通用户态程序，读 netlink 事件流不受 udev 沙箱限制。
+"""
+import subprocess, sys, os, time, stat
+
+LOG = "/var/log/despair-automount.log"
+MTAB = "/proc/mounts"
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f:
+            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+def mounts():
+    out = []
+    try:
+        with open(MTAB) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    out.append((p[0], p[1].replace("\\040", " "), p[2]))
+    except Exception:
+        pass
+    return out
+
+def is_block(path):
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except Exception:
+        return False
+
+def cleanup():
+    gone = [(s, m) for s, m, _ in mounts() if m.startswith("/mnt/") and not is_block(s)]
+    for src, mnt in gone:
+        r = subprocess.run(["umount", "-l", mnt], capture_output=True)
+        if r.returncode == 0:
+            log("UMOUNT %s detached %s" % (src, mnt))
+        else:
+            log("UMOUNT-FAIL %s at %s: %s" % (src, mnt,
+                r.stderr.decode("utf-8", "replace").strip()))
+    live = set(m for _, m, _ in mounts())
+    try:
+        for name in os.listdir("/mnt"):
+            p = os.path.join("/mnt", name)
+            if os.path.isdir(p) and p not in live:
+                try:
+                    os.rmdir(p)
+                    log("CLEAN removed %s" % p)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+def main():
+    log("HOTPLUGD started (pid %d)" % os.getpid())
+    cleanup()
+    proc = subprocess.Popen(
+        ["udevadm", "monitor", "--udev", "--property", "--subsystem-match=block"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    cur = {}
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        if not line:
+            if cur.get("ACTION") == "remove":
+                dev = cur.get("DEVNAME", "")
+                dt = cur.get("DEVTYPE", "")
+                if dt in ("disk", "partition") and not dev.startswith("/dev/loop"):
+                    log("EVENT remove %s (%s)" % (dev, dt))
+                    time.sleep(0.4)
+                    cleanup()
+            cur = {}
+            continue
+        if "=" in line:
+            k, _, v = line.partition("=")
+            cur[k] = v
+    log("HOTPLUGD exited")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

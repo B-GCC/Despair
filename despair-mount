@@ -1,0 +1,200 @@
+#!/bin/bash
+# Despair OS
+#   udev -> despair-mount@<dev>.service    despair-mount /dev/sdX1
+#
+# NTFS           BUGS.md
+#  1. c9s     ntfs3     Live             ntfs-3g(FUSE)
+#  2. ntfs-3g         ntfs3              big_writes/windows_names/nls=utf8
+#  3. Windows         hiberfil.sys    ntfs-3g
+#     "The disk contains an unclean file system"
+#        -o remove_hiberfile     ro,noload
+#  4. ESP EFI
+
+ARG="$1"
+
+# ---------- 60              ----------
+#
+#    DESPAIR_MOUNT_BUDGET      60
+#     watchdog + PID          timeout       ntfs-3g
+#        FUSE
+BUDGET="${DESPAIR_MOUNT_BUDGET:-60}"
+case "$BUDGET" in *[!0-9]*) BUDGET=60 ;; esac
+MAINPID=$$
+( sleep "$BUDGET"; kill -0 "$MAINPID" 2>/dev/null || exit 0;
+  printf "[%s] TIMEOUT %s exceeded %ss budget, giving up\n" \
+    "$(date +'%F %T')" "$ARG" "$BUDGET" >> /var/log/despair-automount.log 2>/dev/null;
+  kill -TERM "$MAINPID" 2>/dev/null ) &
+WATCHDOG=$!
+trap '[ -n "$WATCHDOG" ] && kill "$WATCHDOG" 2>/dev/null' EXIT
+
+
+# ----------            ----------
+#        udev          block       /    remount rw
+# /mnt        USB           mount
+#
+#  1.
+#  2.         timeout
+DEP="${DESPAIR_MOUNT_DELAY:-8}"
+case "$DEP" in *[!0-9]*) DEP=8 ;; esac
+UPTIME=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+[ -n "$UPTIME" ] || UPTIME=999
+if [ "$UPTIME" -lt "$DEP" ]; then
+    SLEEP_N=$((DEP - UPTIME))
+    [ "$SLEEP_N" -gt 30 ] && SLEEP_N=30
+    sleep "$SLEEP_N"
+fi
+#                        10
+WAIT=0
+while [ ! -b "$1" ] && [ "$WAIT" -lt 10 ]; do
+    sleep 1
+    WAIT=$((WAIT + 1))
+done
+
+#       UUID udev            /dev/sdX
+#              /dev/sdX
+#   ntfs-3g   /dev/disk/by-uuid/xxx        "   "
+#       0        findmnt / /proc/mounts
+if [ "${ARG#/dev/}" != "$ARG" ] && [ -e "$ARG" ]; then
+    DEV=$(readlink -f "$ARG")
+else
+    DEV=""
+    for cand in "/dev/disk/by-uuid/$ARG" "/dev/disk/by-label/$ARG"; do
+        if [ -e "$cand" ]; then
+            DEV=$(readlink -f "$cand")
+            break
+        fi
+    done
+fi
+
+# ----------    ----------
+#                         2>>"$LOG"
+#       ": No such file or directory" log     command not found
+LOG=/var/log/despair-automount.log
+log() {
+    local msg
+    msg=$(printf "[%s] %s" "$(date +'%F %T')" "$*")
+    mkdir -p /var/log 2>/dev/null
+    printf '%s\n' "$msg" >> "$LOG" 2>/dev/null
+    printf '%s\n' "$msg" >&2
+}
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+touch "$LOG" 2>/dev/null
+
+[ -b "$DEV" ] || { log "SKIP $DEV not a block device"; exit 0; }
+if grep -q "^$DEV " /proc/mounts 2>/dev/null; then
+    log "SKIP $DEV already mounted"; exit 0
+fi
+
+# ----------      ----------
+FS=$(blkid -p -o value -s TYPE "$DEV" 2>/dev/null)
+LABEL=$(blkid -p -o value -s LABEL "$DEV" 2>/dev/null)
+UUID=$(blkid -p -o value -s UUID "$DEV" 2>/dev/null)
+PARTTYPE=$(blkid -p -o value -s PART_ENTRY_TYPE "$DEV" 2>/dev/null)
+PARTNAME=$(blkid -p -o value -s PART_ENTRY_NAME "$DEV" 2>/dev/null)
+[ -n "$FS" ] || { log "SKIP $DEV no filesystem"; exit 0; }
+
+# ----------       EFI      ----------
+#       touch /etc/despair-mount-efi       DESPAIR_MOUNT_EFI=1
+SKIP_EFI=1
+[ -f /etc/despair-mount-efi ] && SKIP_EFI=0
+[ "${DESPAIR_MOUNT_EFI:-0}" = "1" ] && SKIP_EFI=0
+
+if [ "$SKIP_EFI" = "1" ]; then
+    # a)      GUID = EFI System Partition
+    if [ "$PARTTYPE" = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]; then
+        log "SKIP $DEV EFI System Partition (PART_ENTRY_TYPE)"
+        exit 0
+    fi
+    # b) FAT      ESP
+    ULABEL=$(echo "$LABEL" | tr "[:lower:]" "[:upper:]")
+    case "$ULABEL" in
+        EFI|ESP|SYSTEM|SYSTEM_RESERVED)
+            if [ "$FS" = "vfat" ]; then
+                log "SKIP $DEV EFI System Partition (label=$LABEL)"
+                exit 0
+            fi
+            ;;
+    esac
+    # c)        FAT +      EFI
+    if [ "$FS" = "vfat" ]; then
+        SZ=$(blockdev --getsize64 "$DEV" 2>/dev/null)
+        [ -n "$SZ" ] || SZ=0
+        if [ "$SZ" -gt 0 ] && [ "$SZ" -lt 314572800 ]; then
+            TMP=$(mktemp -d)
+            if timeout 8 mount -t vfat -o ro,umask=077 "$DEV" "$TMP" 2>/dev/null; then
+                if [ -d "$TMP/EFI" ]; then
+                    umount "$TMP" 2>/dev/null
+                    rmdir "$TMP" 2>/dev/null
+                    log "SKIP $DEV EFI System Partition (has /EFI, ${SZ} bytes)"
+                    exit 0
+                fi
+                umount "$TMP" 2>/dev/null
+            fi
+            rmdir "$TMP" 2>/dev/null
+        fi
+    fi
+fi
+
+# ----------       ----------
+SAFE=$(echo "${LABEL:-${PARTNAME:-${UUID:-${DEV##*/}}}}" | tr ' /\\:*?"<>|' '_________' | cut -c1-64)
+[ -n "$SAFE" ] || SAFE="disk"
+MNT="/mnt/$SAFE"
+if mountpoint -q "$MNT" 2>/dev/null; then
+    MNT="${MNT}-$(echo "$DEV" | tr '/' '_')"
+fi
+mkdir -p "$MNT" 2>>"$LOG"
+
+# ----------         ----------
+MOUNT_OK=0
+case "$FS" in
+    vfat)
+        timeout 15 mount -t vfat -o "rw,nosuid,nodev,uid=0,gid=0,umask=022,shortname=mixed,utf8=1" \
+            "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+    exfat)
+        timeout 15 mount -t exfat -o "rw,nosuid,nodev,uid=0,gid=0,umask=022" \
+            "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+    ntfs|ntfs3)
+        #    ntfs-3g (FUSE)                /
+        NTFS_OPTS="rw,big_writes,windows_names,uid=0,gid=0,umask=022,nls=utf8"
+        if timeout 25 mount -t ntfs-3g -o "$NTFS_OPTS" "$DEV" "$MNT" 2>>"$LOG"; then
+            MOUNT_OK=1
+        else
+            #    Windows      /        hiberfil.sys
+            log "NOTE $DEV ntfs-3g first attempt failed, retry with remove_hiberfile"
+            if timeout 20 mount -t ntfs-3g -o "$NTFS_OPTS,remove_hiberfile" "$DEV" "$MNT" 2>>"$LOG"; then
+                MOUNT_OK=1
+                log "NOTE $DEV mounted after removing hiberfil (unclean NTFS)"
+            else
+                #         + noload    $LogFile
+                log "NOTE $DEV ntfs-3g rw failed, falling back to ro,noload"
+                if timeout 15 mount -t ntfs-3g -o "ro,noload,big_writes,uid=0,gid=0,umask=022,nls=utf8" \
+                        "$DEV" "$MNT" 2>>"$LOG"; then
+                    MOUNT_OK=1
+                    log "WARN $DEV mounted READ-ONLY (unclean NTFS, run: ntfsfix $DEV)"
+                fi
+            fi
+        fi
+        # ntfs-3g           ntfs3
+        if [ "$MOUNT_OK" = "0" ]; then
+            log "NOTE $DEV ntfs-3g unavailable, trying kernel ntfs3"
+            timeout 15 mount -t ntfs3 -o "rw,uid=0,gid=0,umask=022,iocharset=utf8" \
+                "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        fi
+        ;;
+    iso9660|udf)
+        timeout 15 mount -t "$FS" -o "ro,nosuid,nodev" "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+    *)
+        timeout 15 mount -o "rw,nosuid,nodev" "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+esac
+
+if [ "$MOUNT_OK" = "1" ]; then
+    log "OK   $DEV ($FS, label=$LABEL) -> $MNT"
+else
+    rmdir "$MNT" 2>/dev/null
+    log "FAIL $DEV ($FS) cannot mount"
+fi
+exit 0

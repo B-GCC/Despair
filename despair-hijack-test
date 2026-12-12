@@ -1,0 +1,53 @@
+#!/bin/bash
+# hijack 全模式冒烟：每个模式限时跑，检查是否正常进入工作状态
+P=0; F=0
+ok(){ P=$((P+1)); echo "PASS  $*"; }
+bad(){ F=$((F+1)); echo "FAIL  $*"; }
+
+echo "=========== HIJACK ALL-MODE TEST ==========="
+IFACE=$(ip -o route show default | awk '{print $5; exit}')
+GW=$(ip -o route show default | awk '{print $3; exit}')
+echo "iface=$IFACE gateway=$GW"
+[ -z "$IFACE" ] && IFACE=eth0
+
+run() {
+  name="$1"; secs="$2"; shift 2
+  timeout -s INT "$secs" "$@" > /tmp/hj.out 2>&1
+  rc=$?
+  line=$(head -c 300 /tmp/hj.out | tr -d "\r" | head -2 | tr "\n" " ")
+  if [ $rc -eq 124 ] || [ $rc -eq 130 ]; then
+    ok "$name ran ${secs}s rc=$rc :: $line"
+  elif [ $rc -eq 0 ]; then
+    ok "$name exit0 :: $line"
+  else
+    bad "$name rc=$rc :: $line"
+  fi
+}
+
+echo "--- bettercap based ---"
+run scan 12 hijack scan
+run mitm 12 hijack mitm
+run arp-all 10 hijack arp all
+
+echo "--- classic tools ---"
+run sslstrip 10 hijack sslstrip
+run proxy 10 hijack proxy 8080
+run sniff 8 hijack sniff
+run dump 8 hijack dump 6
+
+echo "--- raw tools ---"
+run arpspoof 6 arpspoof -i "$IFACE" -t "$GW" "$GW"
+run macof 6 macof -i "$IFACE"
+run tcpkill 6 tcpkill -i "$IFACE" -9 port 80
+run dnsspoof 6 dnsspoof -i "$IFACE"
+run bettercap-ver 10 bettercap -version
+run mitmdump-ver 10 mitmdump --version
+run pcap-probe 8 tcpdump -i "$IFACE" -c 1 -w /tmp/p.pcap
+
+echo "--- dns hijack ---"
+printf "192.0.2.1 example.test\n" > /tmp/hijack.hosts
+run dns 8 hijack dns /tmp/hijack.hosts
+
+echo "============================================"
+echo "HIJACK RESULT: $P passed, $F failed"
+echo "============ HIJACK END ===================="

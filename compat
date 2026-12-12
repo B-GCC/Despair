@@ -1,0 +1,251 @@
+#!/bin/bash
+# compat - Warm 4GW "super compatibility" launcher.
+#
+# Compatibility in this image lives in the KERNEL: binfmt_misc handlers are
+# registered at boot, so the kernel itself recognises MZ/PE (Windows), NE
+# (Windows 3.x), LX (OS/2) and Mach-O (Mac OS X) files and hands them to the
+# right engine.  A foreign program therefore runs like any other executable:
+#   ./setup.exe      -> wine
+#   ./game.com       -> dosbox
+#   ./program.exe    -> OS/2 box
+#   ./App.app/App    -> Mac OS X box
+# This tool is the human-facing view of that machinery.
+#
+# Everything user-visible is plain ASCII: the Linux console font shipped in
+# this image has no CJK glyphs, so Chinese text turns into boxes on tty0.
+
+VERSION="2.0"
+HOMEDIR="${HOME:-/root}/compat"
+WINES="/usr/bin/wine"
+DOSBOX="/usr/bin/dosbox"
+DISPATCH="/usr/libexec/despair-binfmt"
+BINFMT="/proc/sys/fs/binfmt_misc"
+
+log() { printf '%s\n' "$*"; }
+die() { printf 'compat: %s\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# --- engine detection -------------------------------------------------------
+# The dispatcher decides what a file is for the kernel; asking it the same
+# question here keeps "compat run" and "./file.exe" from ever disagreeing.
+engine_for() {
+    f="$1"
+    [ -f "$f" ] || { echo none; return; }
+    if [ -x "$DISPATCH" ]; then
+        kind=$(DESPAIR_BINFMT_DRYRUN=1 "$DISPATCH" "$f" 2>/dev/null | awk '{print $NF}')
+    else
+        kind=""
+    fi
+    case "$kind" in
+        pe64)  echo wine ;;
+        pe32)  echo wine32 ;;
+        dos)   echo dosbox ;;
+        ne)    echo win16 ;;
+        lx)    echo os2 ;;
+        macho) echo macos ;;
+        elf)   echo native ;;
+        *)     echo none ;;
+    esac
+}
+
+engine_note() {
+    case "$1" in
+        wine)   echo "Windows PE, 64-bit (wine 8.0)" ;;
+        wine32) echo "Windows PE, 32-bit - needs 32-bit wine, absent" ;;
+        dosbox) echo "DOS / COM program" ;;
+        win16)  echo "Windows 3.x (NE) - needs 16-bit wine, absent" ;;
+        os2)    echo "OS/2 (LX) - runs inside an emulated OS/2 box" ;;
+        macos)  echo "Mac OS X (Mach-O) - runs inside an emulated Mac box" ;;
+        native) echo "Linux / ELF" ;;
+        *)      echo "-" ;;
+    esac
+}
+
+# --- listing ----------------------------------------------------------------
+scan_dir() {
+    d="$1"
+    [ -d "$d" ] || return 0
+    for f in "$d"/*; do
+        [ -f "$f" ] || continue
+        e=$(engine_for "$f")
+        [ "$e" = none ] && continue
+        printf '  %-8s %9s  %s\n' "$e" "$(du -h "$f" 2>/dev/null | cut -f1)" "$f"
+    done
+    # one level down: people sort their stuff into dos/ win/ os2/ folders
+    for s in "$d"/*/; do
+        [ -d "$s" ] || continue
+        for f in "$s"*; do
+            [ -f "$f" ] || continue
+            e=$(engine_for "$f")
+            [ "$e" = none ] && continue
+            printf '  %-8s %9s  %s\n' "$e" "$(du -h "$f" 2>/dev/null | cut -f1)" "$f"
+        done
+    done
+}
+
+binfmt_line() {
+    n=$(ls "$BINFMT" 2>/dev/null | grep -v -E '^(register|status)$')
+    if [ -z "$n" ]; then
+        echo "  (no handlers registered - is despair-compat.service running?)"
+        return
+    fi
+    for h in $n; do
+        it=$(awk '/^interpreter /{print $2}' "$BINFMT/$h" 2>/dev/null)
+        mg=$(awk '/^magic /{print $2}' "$BINFMT/$h" 2>/dev/null)
+        printf '  %-18s magic %-12s -> %s\n' "$h" "$mg" "$it"
+    done
+}
+
+list_all() {
+    log "Warm 4GW - SUPER COMPATIBILITY"
+    log ""
+    log "Kernel binfmt_misc handlers:"
+    binfmt_line
+    log ""
+    log "Runnable programs:"
+    found=0
+    for d in "$HOMEDIR" /root /media/* /run/media/* ; do
+        out=$(scan_dir "$d")
+        if [ -n "$out" ]; then printf '%s\n' "$out"; found=1; fi
+    done
+    [ "$found" = 0 ] && log "  (none - copy a .exe into $HOMEDIR)"
+    log ""
+    log "Engines:"
+    printf '  %-8s %s\n' "wine"   "$(engine_version wine)"
+    printf '  %-8s %s\n' "dosbox" "$(engine_version dosbox)"
+    printf '  %-8s %s\n' "qemu"   "$(engine_version qemu)"
+    log ""
+    log "Usage: compat run <file>   compat binfmt   compat info   compat test"
+}
+
+engine_version() {
+    case "$1" in
+        wine)   "$WINES" --version 2>/dev/null || echo "(not installed)" ;;
+        dosbox) "$DOSBOX" -version 2>&1 | head -1 || echo "(not installed)" ;;
+        qemu)   for qb in /usr/bin/qemu-system-i386 /usr/bin/qemu-system-x86_64 /usr/libexec/qemu-kvm; do
+                    [ -x "$qb" ] && { "$qb" --version 2>/dev/null | head -1; exit 0; }
+                done
+                echo "(not installed)" ;;
+        *) echo "-" ;;
+    esac
+}
+
+info() {
+    log "Warm 4GW - SUPER COMPATIBILITY (compat $VERSION)"
+    log ""
+    log "  Where it lives : the kernel. binfmt_misc rules in /etc/binfmt.d are"
+    log "                   applied at boot by despair-compat.service, so the"
+    log "                   kernel dispatches foreign executables itself."
+    log ""
+    log "  Windows PE 64  : wine 8.0 (EPEL9, 64-bit only)"
+    log "                   prefix ${WINEPREFIX:-/root/.wine}"
+    log "  Windows 3.x NE : not supported (needs 16-bit wine)"
+    log "  DOS / COM      : dosbox-staging 0.81.2 (SDL2, 8086 machine)"
+    log "  OS/2 LX        : qemu-kvm 10.1 booting an OS/2 image"
+    log "  Mac OS X       : qemu-kvm booting an Intel Mac image"
+    log "  Linux ELF      : native kernel"
+    log "  Cross-compiler : $(command -v x86_64-w64-mingw32-gcc >/dev/null && echo 'mingw64-gcc 14.2.1' || echo '-')"
+    log ""
+    log "  Machine images are not shipped with the ISO (they are licensed"
+    log "  operating systems).  Drop one in and the kernel dispatch picks it up:"
+    log "    /root/compat/os2   - OS/2 Warp disk image (.img)"
+    log "    /root/compat/macos - Mac OS X disk image (.img / .iso)"
+    log ""
+    log "  Not available on CentOS Stream 9 / EPEL9: wine 32-bit (wow64),"
+    log "  box86, box64, qemu-user-static, dosbox-x, scummvm, proton."
+}
+
+# --- running ----------------------------------------------------------------
+run_wine() {
+    f="$1"
+    export WINEPREFIX="${WINEPREFIX:-/root/.wine}"
+    export WINEDEBUG="${WINEDEBUG:-fixme-all,err-winediag}"
+    export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml=}"
+    [ -d "$WINEPREFIX" ] || { log "creating wine prefix $WINEPREFIX ..."; "$WINES" wineboot --init >/dev/null 2>&1; }
+    # A killed Wine leaves a stale lock and the next start hangs waiting for a
+    # dialog it cannot show (no zenity in a live image).
+    rm -f "$WINEPREFIX"/.lock 2>/dev/null
+    log "running with wine: $f"
+    exec "$WINES" "$f"
+}
+
+run_dosbox() {
+    f="$1"
+    dir=$(dirname "$f")
+    base=$(basename "$f")
+    log "running with dosbox: $base"
+    exec "$DOSBOX" -c "mount c \"$dir\"" -c "c:" -c "$base" -c "exit"
+}
+
+run_emulated() {
+    # OS/2 and Mac OS X are whole machines, not binaries: start the image.
+    f="$1"; which="$2"
+    case "$which" in
+        os2)   img=${OS2_IMAGE:-/root/compat/os2/os2.img}; qb=/usr/bin/qemu-system-i386 ;;
+        macos) img=${MAC_IMAGE:-/root/compat/macos/macos.img}; qb=/usr/bin/qemu-system-i386 ;;
+    esac
+    [ -x "$qb" ] || die "no emulator ($qb) installed"
+    [ -f "$img" ] || die "no machine image at $img - see compat info"
+    log "booting $which image: $img"
+    exec "$qb" -m 1024 -cdrom "$img" -boot d
+}
+
+run_native() {
+    f="$1"
+    log "running natively: $f"
+    exec "$f"
+}
+
+do_run() {
+    f="$1"
+    [ -n "$f" ] || die "usage: compat run <file>"
+    [ -e "$f" ] || die "no such file: $f"
+    e=$(engine_for "$f")
+    case "$e" in
+        wine)   have wine   || die "wine is not installed";   run_wine "$f" ;;
+        wine32) die "32-bit PE: this wine build is 64-bit only" ;;
+        dosbox) have dosbox || die "dosbox is not installed"; run_dosbox "$f" ;;
+        win16)  die "Windows 3.x NE binaries need 16-bit wine, absent here" ;;
+        os2)    run_emulated "$f" os2 ;;
+        macos)  run_emulated "$f" macos ;;
+        native) run_native "$f" ;;
+        *)      die "do not know how to run this file (try: file \"$f\")" ;;
+    esac
+}
+
+# --- self test --------------------------------------------------------------
+do_test() {
+    pass=0; fail=0
+    chk() { if eval "$2" >/dev/null 2>&1; then printf 'PASS  %s\n' "$1"; pass=$((pass+1)); else printf 'FAIL  %s\n' "$1"; fail=$((fail+1)); fi; }
+    chk "wine"            "wine --version"
+    chk "file(1)"         "command -v file"
+    chk "wine PE runtime" "[ -e /usr/lib64/wine/x86_64-windows/kernel32.dll ]"
+    chk "mingw64 compiler" "command -v x86_64-w64-mingw32-gcc"
+    chk "wine prefix"     "[ -d ${WINEPREFIX:-/root/.wine}/drive_c ]"
+    chk "binfmt_misc mounted" "[ -d $BINFMT ]"
+    chk "kernel PE handler"   "grep -q despair /proc/sys/fs/binfmt_misc/despair-mz 2>/dev/null || grep -q despair /proc/sys/fs/binfmt_misc/despair-pe 2>/dev/null"
+    chk "dispatcher"      "[ -x $DISPATCH ]"
+    chk "dosbox"          "command -v dosbox"
+    chk "emulator"        "[ -x /usr/libexec/qemu-kvm ] || [ -x /usr/bin/qemu-system-i386 ]"
+    log ""
+    log "RESULT: $pass passed, $fail failed"
+    [ "$fail" = 0 ]
+}
+
+do_binfmt() {
+    log "kernel binfmt_misc handlers ($BINFMT):"
+    binfmt_line
+    log ""
+    log "registered rules live in /etc/binfmt.d/*.conf and are applied by"
+    log "despair-compat.service at every boot."
+}
+
+case "${1:-}" in
+    ""|list|ls)  list_all ;;
+    run|start)   shift; do_run "$@" ;;
+    binfmt)      do_binfmt ;;
+    info|-i)     info ;;
+    test)        do_test ;;
+    -h|--help|help) sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//' ;;
+    *)           die "unknown command: $1 (try: compat)" ;;
+esac
