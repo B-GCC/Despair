@@ -1,0 +1,36 @@
+#!/bin/bash
+# Switch the live session between the graphical UI and a plain console.
+#
+#   despair-session          show the configured boot mode
+#   despair-session gui      boot into the TI-99 desktop next time
+#   despair-session cli      boot into a plain console next time
+#   despair-session now      start the GUI in this console right now
+case "${1:-status}" in
+  status)
+    if [ -e /etc/despair-cli ]; then
+        echo "BOOT MODE : CLI   (graphical interface disabled)"
+    else
+        echo "BOOT MODE : GUI   (TI-99 desktop on tty1)"
+    fi
+    echo "CONSOLE   : Ctrl+Alt+F2 opens a real terminal at any time"
+    echo "USE       : despair-session gui | cli | now"
+    ;;
+  gui)
+    rm -f /etc/despair-cli
+    echo "Boot mode set to GUI. Reboot to apply, or run: despair-session now"
+    ;;
+  cli)
+    : > /etc/despair-cli
+    echo "Boot mode set to CLI. Reboot to apply."
+    ;;
+  now)
+    rm -f /etc/despair-cli
+    systemctl stop getty@tty1.service 2>/dev/null || true
+    systemctl restart despair-ui.service
+    echo "Graphical interface started on tty1."
+    ;;
+  *)
+    echo "usage: despair-session [status|gui|cli|now]" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,117 @@
+#!/usr/bin/python3
+"""Despair OS             udev block remove
+
+            udev
+  - RUN+=    seccomp    mount()/AF_UNIX
+  - remove     SYSTEMD_WANTS    systemd    dev-*.device
+  -               netlink       udev
+"""
+import subprocess, sys, os, time, stat
+
+LOG = "/var/log/despair-automount.log"
+MTAB = "/proc/mounts"
+
+def log(msg):
+    try:
+        with open(LOG, "a") as f:
+            f.write("[%s] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+def mounts():
+    out = []
+    try:
+        with open(MTAB) as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 3:
+                    out.append((p[0], p[1].replace("\\040", " "), p[2]))
+    except Exception:
+        pass
+    return out
+
+def is_block(path):
+    try:
+        return stat.S_ISBLK(os.stat(path).st_mode)
+    except Exception:
+        return False
+
+def busy_mounts():
+    """systemd     activating               """
+    busy = set()
+    try:
+        r = subprocess.run(["systemctl", "list-units", "--state=activating",
+                            "--no-legend", "--no-pager", "despair-mount@*"],
+                           capture_output=True, timeout=5)
+        for line in r.stdout.decode("utf-8", "replace").splitlines():
+            parts = line.split()
+            if parts:
+                busy.add(parts[0])
+    except Exception:
+        pass
+    return busy
+
+def cleanup():
+    gone = [(s, m) for s, m, _ in mounts() if m.startswith("/mnt/") and not is_block(s)]
+    for src, mnt in gone:
+        r = subprocess.run(["umount", "-l", mnt], capture_output=True)
+        if r.returncode == 0:
+            log("UMOUNT %s detached %s" % (src, mnt))
+        else:
+            log("UMOUNT-FAIL %s at %s: %s" % (src, mnt,
+                r.stderr.decode("utf-8", "replace").strip()))
+    live = set(m for _, m, _ in mounts())
+    try:
+        for name in os.listdir("/mnt"):
+            p = os.path.join("/mnt", name)
+            if os.path.isdir(p) and p not in live:
+                try:
+                    os.rmdir(p)
+                    log("CLEAN removed %s" % p)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+def main():
+    log("HOTPLUGD started (pid %d)" % os.getpid())
+    #            udev           block
+    #           despair-mount@.service
+    # cleanup()   "     "            umount
+    #         /mnt
+    #
+    try:
+        up = float(open("/proc/uptime").read().split()[0])
+    except Exception:
+        up = 999.0
+    if up < 15.0:
+        d = 15.0 - up
+        log("HOTPLUGD startup grace: sleeping %.1fs (uptime %.1fs)" % (d, up))
+        time.sleep(d)
+    cleanup()
+    proc = subprocess.Popen(
+        ["udevadm", "monitor", "--udev", "--property", "--subsystem-match=block"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
+    cur = {}
+    for line in proc.stdout:
+        line = line.rstrip("\n")
+        if not line:
+            if cur.get("ACTION") == "remove":
+                dev = cur.get("DEVNAME", "")
+                dt = cur.get("DEVTYPE", "")
+                if dt in ("disk", "partition") and not dev.startswith("/dev/loop"):
+                    log("EVENT remove %s (%s)" % (dev, dt))
+                    time.sleep(0.4)
+                    cleanup()
+            cur = {}
+            continue
+        if "=" in line:
+            k, _, v = line.partition("=")
+            cur[k] = v
+    log("HOTPLUGD exited")
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass

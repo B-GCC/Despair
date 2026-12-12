@@ -1,0 +1,184 @@
+#!/bin/bash
+# Despair OS 自动挂载脚本
+# 由 udev -> despair-mount@<dev>.service 调用：despair-mount /dev/sdX1
+#
+# NTFS 相关修复要点（详见 BUGS.md）：
+#  1. c9s 内核的 ntfs3 是模块，Live 环境不一定加载；统一走 ntfs-3g(FUSE) 最稳。
+#  2. ntfs-3g 不能直接套内核 ntfs3 那套选项，必须用它自己的：big_writes/windows_names/nls=utf8。
+#  3. Windows 快速启动留下的 hiberfil.sys 会让 ntfs-3g 报
+#     "The disk contains an unclean file system" 并拒绝可写挂载，
+#     需要 -o remove_hiberfile 或退到 ro,noload。
+#  4. ESP（EFI 系统分区）默认不挂载。
+
+ARG="$1"
+
+# ---------- 启动宽限期（团团需求）----------
+# 真机开机瞬间 udev 会一口气冒出大量 block 事件：此时 / 才刚 remount rw、
+# /mnt 可能还没就绪、USB 存储还在枚举。直接 mount 容易互相卡住，把整个
+# 启动流程拖死。这里做两件事：
+#  1. 系统启动后的宽限期内先不急着挂，等设备与根文件系统稳定
+#  2. 单次挂载整体加 timeout，绝不允许无限期阻塞
+DEP="${DESPAIR_MOUNT_DELAY:-8}"
+case "$DEP" in *[!0-9]*) DEP=8 ;; esac
+UPTIME=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+[ -n "$UPTIME" ] || UPTIME=999
+if [ "$UPTIME" -lt "$DEP" ]; then
+    SLEEP_N=$((DEP - UPTIME))
+    [ "$SLEEP_N" -gt 30 ] && SLEEP_N=30
+    sleep "$SLEEP_N"
+fi
+# 设备可能还在枚举：等它真的出现为块设备，最多 10 秒
+WAIT=0
+while [ ! -b "$1" ] && [ "$WAIT" -lt 10 ]; do
+    sleep 1
+    WAIT=$((WAIT + 1))
+done
+
+# 参数可能是 UUID（udev 传进来的），也可能是 /dev/sdX 路径。
+# 【关键】必须解析成真实的 /dev/sdX 再挂：
+#   ntfs-3g 走 /dev/disk/by-uuid/xxx 这种符号链接会"假成功"——
+#   返回码 0 但根本没挂上，findmnt / /proc/mounts 里查不到，极难排查。
+if [ "${ARG#/dev/}" != "$ARG" ] && [ -e "$ARG" ]; then
+    DEV=$(readlink -f "$ARG")
+else
+    DEV=""
+    for cand in "/dev/disk/by-uuid/$ARG" "/dev/disk/by-label/$ARG"; do
+        if [ -e "$cand" ]; then
+            DEV=$(readlink -f "$cand")
+            break
+        fi
+    done
+fi
+
+# ---------- 日志 ----------
+# 【历史教训】这段曾被一次补丁误删，导致下面所有 2>>"$LOG" 全部变成
+# 空重定向报 ": No such file or directory"，log 也变成 command not found。
+LOG=/var/log/despair-automount.log
+log() {
+    local msg
+    msg=$(printf "[%s] %s" "$(date +'%F %T')" "$*")
+    mkdir -p /var/log 2>/dev/null
+    printf '%s\n' "$msg" >> "$LOG" 2>/dev/null
+    printf '%s\n' "$msg" >&2
+}
+mkdir -p "$(dirname "$LOG")" 2>/dev/null
+touch "$LOG" 2>/dev/null
+
+[ -b "$DEV" ] || { log "SKIP $DEV not a block device"; exit 0; }
+if grep -q "^$DEV " /proc/mounts 2>/dev/null; then
+    log "SKIP $DEV already mounted"; exit 0
+fi
+
+# ---------- 基础属性 ----------
+FS=$(blkid -p -o value -s TYPE "$DEV" 2>/dev/null)
+LABEL=$(blkid -p -o value -s LABEL "$DEV" 2>/dev/null)
+UUID=$(blkid -p -o value -s UUID "$DEV" 2>/dev/null)
+PARTTYPE=$(blkid -p -o value -s PART_ENTRY_TYPE "$DEV" 2>/dev/null)
+PARTNAME=$(blkid -p -o value -s PART_ENTRY_NAME "$DEV" 2>/dev/null)
+[ -n "$FS" ] || { log "SKIP $DEV no filesystem"; exit 0; }
+
+# ---------- 默认不挂载 EFI 系统分区 ----------
+# 想恢复挂载：touch /etc/despair-mount-efi   或   DESPAIR_MOUNT_EFI=1
+SKIP_EFI=1
+[ -f /etc/despair-mount-efi ] && SKIP_EFI=0
+[ "${DESPAIR_MOUNT_EFI:-0}" = "1" ] && SKIP_EFI=0
+
+if [ "$SKIP_EFI" = "1" ]; then
+    # a) 分区类型 GUID = EFI System Partition
+    if [ "$PARTTYPE" = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" ]; then
+        log "SKIP $DEV EFI System Partition (PART_ENTRY_TYPE)"
+        exit 0
+    fi
+    # b) FAT 且卷标像 ESP
+    ULABEL=$(echo "$LABEL" | tr "[:lower:]" "[:upper:]")
+    case "$ULABEL" in
+        EFI|ESP|SYSTEM|SYSTEM_RESERVED)
+            if [ "$FS" = "vfat" ]; then
+                log "SKIP $DEV EFI System Partition (label=$LABEL)"
+                exit 0
+            fi
+            ;;
+    esac
+    # c) 兜底：小容量 FAT + 根目录有 EFI 目录
+    if [ "$FS" = "vfat" ]; then
+        SZ=$(blockdev --getsize64 "$DEV" 2>/dev/null)
+        [ -n "$SZ" ] || SZ=0
+        if [ "$SZ" -gt 0 ] && [ "$SZ" -lt 314572800 ]; then
+            TMP=$(mktemp -d)
+            if timeout 20 mount -t vfat -o ro,umask=077 "$DEV" "$TMP" 2>/dev/null; then
+                if [ -d "$TMP/EFI" ]; then
+                    umount "$TMP" 2>/dev/null
+                    rmdir "$TMP" 2>/dev/null
+                    log "SKIP $DEV EFI System Partition (has /EFI, ${SZ} bytes)"
+                    exit 0
+                fi
+                umount "$TMP" 2>/dev/null
+            fi
+            rmdir "$TMP" 2>/dev/null
+        fi
+    fi
+fi
+
+# ---------- 挂载点名字 ----------
+SAFE=$(echo "${LABEL:-${PARTNAME:-${UUID:-${DEV##*/}}}}" | tr ' /\\:*?"<>|' '_________' | cut -c1-64)
+[ -n "$SAFE" ] || SAFE="disk"
+MNT="/mnt/$SAFE"
+if mountpoint -q "$MNT" 2>/dev/null; then
+    MNT="${MNT}-$(echo "$DEV" | tr '/' '_')"
+fi
+mkdir -p "$MNT" 2>>"$LOG"
+
+# ---------- 分文件系统挂载 ----------
+MOUNT_OK=0
+case "$FS" in
+    vfat)
+        timeout 45 mount -t vfat -o "rw,nosuid,nodev,uid=0,gid=0,umask=022,shortname=mixed,utf8=1" \
+            "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+    exfat)
+        timeout 45 mount -t exfat -o "rw,nosuid,nodev,uid=0,gid=0,umask=022" \
+            "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+    ntfs|ntfs3)
+        # 首选 ntfs-3g (FUSE)：兼容性最好，读写都行，支持压缩/稀疏文件
+        NTFS_OPTS="rw,big_writes,windows_names,uid=0,gid=0,umask=022,nls=utf8"
+        if timeout 60 mount -t ntfs-3g -o "$NTFS_OPTS" "$DEV" "$MNT" 2>>"$LOG"; then
+            MOUNT_OK=1
+        else
+            # 脏卷（Windows 快速启动 / 未安全关机）：hiberfil.sys 挡路
+            log "NOTE $DEV ntfs-3g first attempt failed, retry with remove_hiberfile"
+            if timeout 90 mount -t ntfs-3g -o "$NTFS_OPTS,remove_hiberfile" "$DEV" "$MNT" 2>>"$LOG"; then
+                MOUNT_OK=1
+                log "NOTE $DEV mounted after removing hiberfil (unclean NTFS)"
+            else
+                # 最后退路：只读 + noload（不读 $LogFile），最宽容
+                log "NOTE $DEV ntfs-3g rw failed, falling back to ro,noload"
+                if timeout 45 mount -t ntfs-3g -o "ro,noload,big_writes,uid=0,gid=0,umask=022,nls=utf8" \
+                        "$DEV" "$MNT" 2>>"$LOG"; then
+                    MOUNT_OK=1
+                    log "WARN $DEV mounted READ-ONLY (unclean NTFS, run: ntfsfix $DEV)"
+                fi
+            fi
+        fi
+        # ntfs-3g 全挂不上，才试内核 ntfs3
+        if [ "$MOUNT_OK" = "0" ]; then
+            log "NOTE $DEV ntfs-3g unavailable, trying kernel ntfs3"
+            timeout 45 mount -t ntfs3 -o "rw,uid=0,gid=0,umask=022,iocharset=utf8" \
+                "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        fi
+        ;;
+    iso9660|udf)
+        timeout 45 mount -t "$FS" -o "ro,nosuid,nodev" "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+    *)
+        timeout 45 mount -o "rw,nosuid,nodev" "$DEV" "$MNT" 2>>"$LOG" && MOUNT_OK=1
+        ;;
+esac
+
+if [ "$MOUNT_OK" = "1" ]; then
+    log "OK   $DEV ($FS, label=$LABEL) -> $MNT"
+else
+    rmdir "$MNT" 2>/dev/null
+    log "FAIL $DEV ($FS) cannot mount"
+fi
+exit 0

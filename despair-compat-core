@@ -1,0 +1,32 @@
+#!/bin/bash
+# despair-compat-core - registers the kernel-side foreign binary handlers at boot.
+#
+# binfmt_misc is a kernel filesystem: writing a rule into it makes the kernel
+# itself dispatch that binary format to an interpreter.  This unit mounts it,
+# feeds it /etc/binfmt.d/*.conf through systemd-binfmt, and prints what the
+# kernel ended up knowing about.
+set -u
+P=/proc/sys/fs/binfmt_misc
+
+if ! mountpoint -q "$P" 2>/dev/null; then
+    mount -t binfmt_misc binfmt_misc "$P" 2>/dev/null || true
+fi
+if [ ! -d "$P" ]; then
+    echo 'despair-compat: binfmt_misc is not available in this kernel'
+    exit 1
+fi
+
+systemctl restart systemd-binfmt.service 2>/dev/null || true
+
+echo 'despair-compat: kernel registered binary formats:'
+for f in "$P"/*; do
+    [ -f "$f" ] || continue
+    name=$(basename "$f")
+    case "$name" in register|status) continue ;; esac
+    echo "  $name"
+done
+
+echo 'despair-compat: engines:'
+for b in /usr/bin/wine /usr/local/bin/dosbox /usr/bin/os2run /usr/bin/macrun; do
+    if [ -x "$b" ]; then echo "  OK   $b"; else echo "  --   $b"; fi
+done

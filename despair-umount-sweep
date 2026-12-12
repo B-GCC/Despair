@@ -1,0 +1,29 @@
+#!/bin/bash
+# 扫描 /proc/mounts，把 /mnt/* 下已失效（源设备消失）的挂载点卸掉并清理目录
+LOG=/var/log/despair-automount.log
+log() { echo "[$(date '+%F %T')] $*" >> "$LOG"; }
+sleep 0.4
+changed=0
+while read -r src mnt fstype rest; do
+    case "$mnt" in /mnt/*) ;; *) continue ;; esac
+    # 源设备是否还在
+    if [ -b "$src" ]; then
+        continue
+    fi
+    if umount -l "$mnt" 2>>"$LOG"; then
+        log "UMOUNT $src (gone) detached $mnt"
+        changed=1
+    else
+        log "UMOUNT-FAIL $src at $mnt"
+    fi
+done < /proc/mounts
+
+# 清理 /mnt 下已无挂载的空目录
+for d in /mnt/*; do
+    [ -d "$d" ] || continue
+    if ! mountpoint -q "$d" 2>/dev/null; then
+        rmdir "$d" 2>/dev/null && { log "CLEAN removed $d"; changed=1; }
+    fi
+done
+[ "$changed" = 1 ] || log "SWEEP nothing to do"
+exit 0
